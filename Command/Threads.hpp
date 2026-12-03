@@ -26,25 +26,7 @@ public:
 			panel.WhenButtonClick = [=](int buttonId) {
 				try {
 					if (buttonId == 1) {
-						Doc3D doc = Kompas3D::GetActiveDocument3D();
-						if (!doc) return false;
-						Part topPart = doc.GetTopPart();
-						// Удаляем макрос
-						for (Node& node : topPart.GetNodes()) {
-							if (node.IsType(NodeMacro::TYPE) && node.GetName() == "Реальные резьбы") {
-								topPart.Remove(node);
-							}
-						}
-						
-						NodeMacro macro = topPart.Create<NodeMacro>(false, "Реальные резьбы");
-						ThreadsParameters threadParam = {panel.main.minThreadDiameter, panel.main.clearance};
-						macro.SetUserParam(&threadParam, sizeof(threadParam), MENU_THREADS);
-						for (Node& node : topPart.GetNodes()) {
-							if (node.IsType(ThreadDesignation::TYPE)) {
-								CreateThread(topPart, macro, ThreadDesignation(std::move(node)));
-							}
-						}
-						macro.Update();
+						CreateThreads({panel.main.minThreadDiameter, panel.main.clearance});
 					}
 					edit = NodeMacro(nullptr);
 					panel.Hide();
@@ -60,10 +42,21 @@ public:
 	
 	void Start() {
 		try {
+			if (Kompas3D::HasLibraryParameters()) {
+				const auto minDiameter = Kompas3D::GetLibraryParameter<double>("min_diameter");
+				if (!minDiameter || !std::isfinite(*minDiameter) || *minDiameter < 0) {
+					throw Kompas3DException("Укажите неотрицательный минимальный диаметр резьбы (min_diameter)");
+				}
+				const auto clearance = Kompas3D::GetLibraryParameter<double>("clearance");
+				if (!clearance || !std::isfinite(*clearance)) {
+					throw Kompas3DException("Укажите зазор резьбы (clearance)");
+				}
+				CreateThreads({*minDiameter, *clearance});
+				return;
+			}
+
 			Doc3D doc = Kompas3D::GetActiveDocument3D();
 			if (!doc) return;
-			Part topPart = doc.GetTopPart();
-			
 			edit = doc.GetEditMacroObject();
 			if (edit) {
 				ThreadsParameters threadsParam;
@@ -79,8 +72,30 @@ public:
 	}
 
 private:
-	bool CreateThread(Part& part, NodeMacro& macro, const ThreadDesignation& thread) {
-		if (thread.GetDiameter() < (double)panel.main.minThreadDiameter) return false;
+	void CreateThreads(ThreadsParameters parameters) {
+		Doc3D doc = Kompas3D::GetActiveDocument3D();
+		if (!doc) return;
+		Part topPart = doc.GetTopPart();
+		if (!topPart) throw Kompas3DException("Не удалось получить модель активного документа");
+
+		for (Node& node : topPart.GetNodes()) {
+			if (node.IsType(NodeMacro::TYPE) && node.GetName() == "Реальные резьбы") {
+				topPart.Remove(node);
+			}
+		}
+
+		NodeMacro macro = topPart.Create<NodeMacro>(false, "Реальные резьбы");
+		macro.SetUserParam(&parameters, sizeof(parameters), MENU_THREADS, LIB_NAME, LIB_FILE_NAME);
+		for (Node& node : topPart.GetNodes()) {
+			if (node.IsType(ThreadDesignation::TYPE)) {
+				CreateThread(topPart, macro, ThreadDesignation(std::move(node)), parameters);
+			}
+		}
+		macro.Update();
+	}
+
+	bool CreateThread(Part& part, NodeMacro& macro, const ThreadDesignation& thread, const ThreadsParameters& parameters) {
+		if (thread.GetDiameter() < parameters.minThreadDiameter) return false;
 		Edge beginEdge = thread.GetBeginEdge();
 		Face planarFace = beginEdge.RightFace();
 		Face cylinderFace = beginEdge.LeftFace();
@@ -131,7 +146,8 @@ private:
 		bool xPositive = xyInvert ? p2.y > p0.y : p2.x > p0.x;
 		bool yPositive = xyInvert ? p1.x > p0.x : p1.y > p0.y;
 		
-		drawThreadSketch(sketch, p0.x, p0.y, step, xyInvert, xPositive, yPositive, thread.IsOutside(), 0);
+		drawThreadSketch(sketch, p0.x, p0.y, step, xyInvert, xPositive, yPositive,
+		                 thread.IsOutside(), 0, parameters.clearance);
 		
 		CutEvolution cut = part.Create<CutEvolution>(sketch, helix);
 		
@@ -142,7 +158,8 @@ private:
 		Plane::Point2D a2 = sketch.Projection(axis.GetLastPoint());
 		chamferSketch.Line(a1.x, a1.y, a2.x, a2.y, LineStyle::Axial);
 		drawChamferSketch(chamferSketch, p0.x, p0.y, step, xyInvert, xPositive, yPositive, thread.IsOutside(), 0);
-		drawThreadSketch(chamferSketch, p0.x, p0.y, step, xyInvert, xPositive, yPositive, thread.IsOutside(), -thread.GetLength());
+		drawThreadSketch(chamferSketch, p0.x, p0.y, step, xyInvert, xPositive, yPositive,
+		                 thread.IsOutside(), -thread.GetLength(), parameters.clearance);
 		
 		CutRotated chamferCut = part.Create<CutRotated>(chamferSketch, axis);
 		
@@ -158,14 +175,15 @@ private:
 	}
 
 	// Эскиз профиля резьбы
-	void drawThreadSketch(Sketch& sketch, double x0, double y0, double step, bool xyInvert, bool xPositive, bool yPositive, bool outside, double shiftY) {
+	void drawThreadSketch(Sketch& sketch, double x0, double y0, double step, bool xyInvert,
+	                      bool xPositive, bool yPositive, bool outside, double shiftY, double clearance) {
 		if (!yPositive) {
 			step = -step;
 			shiftY = -shiftY;
 		}
 		double h = abs((sqrt(3.) / 2.) * step);
 		if (xPositive) h = -h;
-		double c = panel.main.clearance;
+		double c = clearance;
 		if (outside) {
 			h = -h;
 			if (c > abs(h / 8.)) c = -h / 8. - 0.0001;

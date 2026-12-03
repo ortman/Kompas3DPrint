@@ -32,7 +32,7 @@ public:
 						if (edit) {
 							ReplaceGear();
 						} else {
-							CreateGear();
+							CreateGear({panel.main.m, panel.main.count, panel.main.think});
 						}
 					}
 					edit = NodeMacro(nullptr);
@@ -49,6 +49,22 @@ public:
 	
 	void Start() {
 		try {
+			if (Kompas3D::HasLibraryParameters()) {
+				const auto m = Kompas3D::GetLibraryParameter<double>("module");
+				if (!m || !std::isfinite(*m) || *m <= 0) {
+					throw Kompas3DException("Укажите положительный модуль шестерни (module)");
+				}
+				const auto teeth = Kompas3D::GetLibraryParameter<int>("teeth");
+				if (!teeth || *teeth < 3) {
+					throw Kompas3DException("Укажите целое число зубьев от трёх (teeth)");
+				}
+				const auto thick = Kompas3D::GetLibraryParameter<double>("thickness");
+				if (!thick || !std::isfinite(*thick) || *thick <= 0) {
+					throw Kompas3DException("Укажите положительную толщину шестерни (thickness)");
+				}
+				CreateGear({*m, *teeth, *thick});
+				return;
+			}
 			Doc3D doc = Kompas3D::GetActiveDocument3D();
 			if (!doc) {
 				Kompas3D::Error("Не найден активный 3D документ");
@@ -70,28 +86,25 @@ public:
 	}
 
 private:
-	void CreateGear() {
+	void CreateGear(GearParameters gearParam) {
 		Doc3D doc = Kompas3D::GetActiveDocument3D();
 		if (!doc) return;
-		double m = panel.main.m;
-		int count = panel.main.count;
-		double think = panel.main.think;
 		Part topPart = doc.GetTopPart();
+		if (!topPart) throw Kompas3DException("Не удалось получить модель активного документа");
 		std::ostringstream name;
-		name << "Шестерня " << m << " x " << count;
+		name << "Шестерня " << gearParam.m << " x " << gearParam.count;
 		NodeMacro macro = topPart.Create<NodeMacro>(false, name.str());
-		GearParameters gearParam = {m, count, think};
-		macro.SetUserParam(&gearParam, sizeof(gearParam), MENU_GEAR);
+		macro.SetUserParam(&gearParam, sizeof(gearParam), MENU_GEAR, LIB_NAME, LIB_FILE_NAME);
 		
 		Sketch sketchBlank = topPart.Create<Sketch>(topPart.GetPlaneXOY(), "BlankSketch");
-		sketchBlank.Circle(0, 0, (m * (count + 2.0)) / 2.0);
-		BaseExtrusion blank = topPart.Create<BaseExtrusion>(sketchBlank, think, 0, "Blank");
+		sketchBlank.Circle(0, 0, (gearParam.m * (gearParam.count + 2.0)) / 2.0);
+		BaseExtrusion blank = topPart.Create<BaseExtrusion>(sketchBlank, gearParam.think, 0, "Blank");
 		
 		Sketch sketchToth = topPart.Create<Sketch>(topPart.GetPlaneXOY(), "TothSketch");
-		DrawTothSketch(sketchToth, m, count);
-		CutExtrusion toth = topPart.Create<CutExtrusion>(sketchToth, 0, think, "TothCut");
+		DrawTothSketch(sketchToth, gearParam.m, gearParam.count);
+		CutExtrusion toth = topPart.Create<CutExtrusion>(sketchToth, 0, gearParam.think, "TothCut");
 				
-		CircularCopy tothArray = topPart.Create<CircularCopy>(count, 360, true, 1, 0, false, topPart.GetAxisOZ(), std::move(toth), "TothCutArray");
+		CircularCopy tothArray = topPart.Create<CircularCopy>(gearParam.count, 360, true, 1, 0, false, topPart.GetAxisOZ(), std::move(toth), "TothCutArray");
 		
 		macro.Add(sketchBlank)
 			.Add(blank)
@@ -129,7 +142,7 @@ private:
 		}
 		if (!sketchBlank || (!blankBase && !blankBoss) || !sketchToth || !toth || !tothArray) return;
 		GearParameters gearParam = {m, count, think};
-		edit.SetUserParam(&gearParam, sizeof(gearParam), MENU_GEAR);
+		edit.SetUserParam(&gearParam, sizeof(gearParam), MENU_GEAR, LIB_NAME, LIB_FILE_NAME);
 		std::ostringstream name;
 		name << "Шестерня " << m << " x " << count;
 		edit.SetName(name.str());

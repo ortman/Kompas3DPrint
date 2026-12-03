@@ -33,7 +33,7 @@ public:
 						if (edit) {
 							ReplaceRack();
 						} else {
-							CreateRack();
+							CreateRack({panel.main.m, panel.main.length, panel.main.think, panel.main.depth});
 						}
 					}
 					edit = NodeMacro();
@@ -50,6 +50,26 @@ public:
 	
 	void Start() {
 		try {
+			if (Kompas3D::HasLibraryParameters()) {
+				const auto m = Kompas3D::GetLibraryParameter<double>("module");
+				if (!m || !std::isfinite(*m) || *m <= 0) {
+					throw Kompas3DException("Укажите положительный модуль шестерни (module)");
+				}
+				const auto length = Kompas3D::GetLibraryParameter<double>("length");
+				if (!length || *length <= 0) {
+					throw Kompas3DException("Укажите целое число зубьев от трёх (length)");
+				}
+				const auto think = Kompas3D::GetLibraryParameter<double>("thickness");
+				if (!think || !std::isfinite(*think) || *think <= 0) {
+					throw Kompas3DException("Укажите положительную толщину шестерни (thickness)");
+				}
+				const auto depth = Kompas3D::GetLibraryParameter<double>("depth");
+				if (!depth || !std::isfinite(*depth) || *depth <= 0) {
+					throw Kompas3DException("Укажите положительную толщину шестерни (depth)");
+				}
+				CreateRack({*m, *length, *think, *depth});
+				return;
+			}
 			Doc3D doc = Kompas3D::GetActiveDocument3D();
 			if (!doc) {
 				Kompas3D::Error("Не найден активный 3D документ");
@@ -72,30 +92,30 @@ public:
 	}
 	
 private:
-	void CreateRack() {
+	void CreateRack(RackParameters rackParam) {
 		Doc3D doc = Kompas3D::GetActiveDocument3D();
 		if (!doc) return;
-		double m = panel.main.m;
-		double length = panel.main.length;
-		double think = panel.main.think;
-		double depth = panel.main.depth;
+		//double m = panel.main.m;
+		//double length = panel.main.length;
+		//double think = panel.main.think;
+		//double depth = panel.main.depth;
 		Part topPart = doc.GetTopPart();
 		std::ostringstream name;
-		name << "Рейка " << m << " x " << length;
+		name << "Рейка " << rackParam.m << " x " << rackParam.length;
 		NodeMacro macro = topPart.Create<NodeMacro>(false, name.str());
-		RackParameters rackParam = {m, length, think, depth};
-		macro.SetUserParam(&rackParam, sizeof(rackParam), MENU_RACK);
+		//RackParameters rackParam = {m, length, think, depth};
+		macro.SetUserParam(&rackParam, sizeof(rackParam), MENU_RACK, LIB_NAME, LIB_FILE_NAME);
 		
 		Sketch sketchBlank = topPart.Create<Sketch>(topPart.GetPlaneXOY(), "BlankSketch");
-		sketchBlank.Rect(0, 0, length, depth);
-		BaseExtrusion blank = topPart.Create<BaseExtrusion>(sketchBlank, think, 0, "Blank");
+		sketchBlank.Rect(0, 0, rackParam.length, rackParam.depth);
+		BaseExtrusion blank = topPart.Create<BaseExtrusion>(sketchBlank, rackParam.think, 0, "Blank");
 		
 		Sketch sketchToth = topPart.Create<Sketch>(topPart.GetPlaneXOY(), "TothSketch");
-		DrawTothSketch(sketchToth, m);
-		CutExtrusion toth = topPart.Create<CutExtrusion>(sketchToth, 0, think, "TothCut");
+		DrawTothSketch(sketchToth, rackParam.m);
+		CutExtrusion toth = topPart.Create<CutExtrusion>(sketchToth, 0, rackParam.think, "TothCut");
 		
-		double step = M_PI * m;
-		MeshCopy tothArray = topPart.Create<MeshCopy>((int)(length / step) + 1, step, 1, 0, std::move(toth), "TothCutArray");
+		double step = M_PI * rackParam.m;
+		MeshCopy tothArray = topPart.Create<MeshCopy>((int)(rackParam.length / step) + 1, step, 1, 0, std::move(toth), "TothCutArray");
 		
 		macro.Add(sketchBlank)
 			.Add(blank)
@@ -134,7 +154,7 @@ private:
 		}
 		if (!sketchBlank || (!blankBase && !blankBoss) || !sketchToth || !toth || !tothArray) return;
 		RackParameters rackParam = {m, length, think, depth};
-		edit.SetUserParam(&rackParam, sizeof(rackParam), MENU_RACK);
+		edit.SetUserParam(&rackParam, sizeof(rackParam), MENU_RACK, LIB_NAME, LIB_FILE_NAME);
 		std::ostringstream name;
 		name << "Рейка " << m << " x " << length;
 		edit.SetName(name.str());

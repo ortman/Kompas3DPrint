@@ -3,6 +3,7 @@
 
 #define IDR_LIBID         100
 #define LIB_NAME          "Kompas 3D Print"
+#define LIB_FILE_NAME     "Kompas3DPrint.rtw"
 
 #define MENU_SETTINGS     1
 #define MENU_OPEN_SLICER  2
