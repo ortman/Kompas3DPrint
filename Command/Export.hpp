@@ -48,7 +48,7 @@ public:
 				if (!saveDlg.ExecuteSaveAs()) return String();
 				int typeIdx = saveDlg.GetActiveType();
 				params.format = types[typeIdx];
-				path = ForceExt(path, params.format.Ext());
+				path = ForceExt(saveDlg.Get(), params.format.Ext());
 			}
 			if (doc.SaveAs(params, path.ToStd())) {
 				return path;
