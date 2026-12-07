@@ -317,9 +317,13 @@ private:
 	// Перезапуск процесса с текущим фантомом: при смене изделия и после вставки — без него
 	// процесс перестаёт реагировать на выбор граней. Работает только из обработчика события
 	// КОМПАС; новый процесс, созданный не из команды, получает «мёртвый» фантом
-	void RestartWithPhantom() {
+	void StopForRestart() {
 		++pendingStops;
 		proc->Stop();
+	}
+
+	void RestartWithPhantom(bool stopped = false) {
+		if (!stopped) StopForRestart();
 		proc->SetPhantom(part);
 		bool run = proc->Run(false, true);
 		// Сопряжения процесса ссылаются на плоскость и ось прежнего фантома
@@ -347,20 +351,21 @@ private:
 					if (!part || !choice || !proc->planeMate.GetSecond() || !proc->axisMate.GetSecond()) {
 						return false; // грани не выбраны — вставлять некуда
 					}
+					std::optional<Part::Placement> at = part.GetPlacement();
 					Node plane = std::move(proc->planeMate.GetSecond());
 					Node axis = std::move(proc->axisMate.GetSecond());
 					// Плоскость оставляем, а отверстие сбрасываем: фантом следует за указателем
 					// по той же грани до выбора следующего отверстия. Убрать одно сопряжение API
 					// не позволяет — удаляем все и создаём сопряжение с плоскостью заново.
-					// Удаляем до вставки: DeleteTemporaryMateConstraints удаляет и сопряжения сборки,
-					// созданные во время процесса
-					bool cleared = proc->ClearMateConstraints();
+					// В v23 временные сопряжения снимаются при остановке предпросмотра.
+					// Снимаем их до создания постоянных сопряжений сборки.
+					const bool cleared = proc->ClearMateConstraints();
 					proc->planeMate = MateConstraint();
 					proc->axisMate = MateConstraint();
+					if (!cleared) StopForRestart();
 					// Компонент из файла каталога штатной вставкой API7. Вставка детали другого документа
 					// (AddPart → SetPartFromFile) работает, но сопряжения такого компонента появляются
 					// в дереве только после переоткрытия сборки
-					std::optional<Part::Placement> at = part.GetPlacement();
 					if (Part newPart = doc.AddComponent(choice->path.ToStd(), choice->embodiment)) {
 						for (int i = 0; i < choice->params.GetCount(); ++i) {
 							newPart.SetVariable(choice->params.GetKey(i).ToStd(), choice->params[i]);
@@ -379,7 +384,7 @@ private:
 					}
 					// Деталь, переданная в AddPart, фантомом больше не показывается — берём её заново
 					part = choice->doc.GetEmbodiment(choice->embodiment);
-					RestartWithPhantom();
+					RestartWithPhantom(!cleared);
 					// Процесс запускается отложенно (Run с PostMessage): сопряжение, созданное до запуска,
 					// фантом не держит, пока не выбрано отверстие. Создаём его после запуска и пересчитываем фантом
 					if (plane) {
