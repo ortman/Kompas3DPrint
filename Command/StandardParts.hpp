@@ -2,12 +2,29 @@
 #define _Kompas3DPrint_StandardParts_hpp_
 
 #include <CtrlLib/CtrlLib.h>
+#include <cmath>
 #include "../Resources.h"
 #include "../KompasAPI/Include/Kompas3D.h"
 
+// Копия для предпросмотра: её перестроение не затрагивает компоненты из файла каталога.
+struct StandardPartPreview {
+	Doc3D doc;
+	String path;
+
+	~StandardPartPreview() {
+		try {
+			if (doc) doc.Close();
+		} catch (...) {
+			RLOG("StandardParts: could not close preview document");
+		}
+		doc = Doc3D();
+		if (!path.IsEmpty()) FileDelete(path);
+	}
+};
+
 // Выбранное изделие: модель, исполнение и значения внешних переменных
 struct StandardPartChoice {
-	Doc3D doc;           // модель, открытая невидимой
+	std::unique_ptr<StandardPartPreview> preview;
 	String path;         // файл модели — из него вставляются компоненты
 	String title;        // «DIN912 M3, L=10» — для кнопки на панели
 	int embodiment = -1; // индекс исполнения КОМПАС
@@ -19,9 +36,13 @@ struct StandardPartChoice {
 // процесса и не отдаёт их значения, а смена фантома у процесса его ломает
 class StandardPartsSelector : public WithStandardPartsModelsLay<TopWindow>  {
 private:
-	Doc3D doc;             // модель, выбранная в дереве
+	std::unique_ptr<StandardPartPreview> preview;
 	String docPath;
 	Vector<String> paramVars; // переменная каждой строки параметров
+	String lastPath;
+	int lastEmbodiment = -1;
+	Value lastEmbodimentLabel;
+	VectorMap<String, double> lastParams;
 
 	// Размер из имени исполнения: «M2.5» → 2.5
 	static double EmbodimentSize(const String& name) {
@@ -39,8 +60,7 @@ private:
 	}
 
 	void CloseModel() {
-		if (doc) doc.Close();
-		doc = Doc3D();
+		preview.reset();
 		docPath = Null;
 		embodiment.Clear();
 		params.Clear();
@@ -48,7 +68,7 @@ private:
 	}
 
 	bool CanAccept() const {
-		return doc && !IsNull(~embodiment);
+		return preview && !IsNull(~embodiment);
 	}
 
 	void OpenModel() {
@@ -57,12 +77,19 @@ private:
 		CloseModel();
 		if (!IsNull(path)) {
 			try {
-				doc = std::move(Kompas3D::Open3D(path.ToStd(), false));
+				auto model = std::make_unique<StandardPartPreview>();
+				model->path = ForceExt(GetTempFileName("Kompas3DPrint-preview-"), ".m3d");
+				if (!FileCopy(path, model->path)) {
+					throw Kompas3DException("Не могу создать копию модели для предпросмотра: " + path.ToStd());
+				}
+				model->doc = Kompas3D::Open3D(model->path.ToStd(), false);
+				if (model->doc) preview = std::move(model);
 			} catch (const Kompas3DException& e) {
 				Kompas3D::Error(e.what());
 			}
 			docPath = path;
-			if (doc) {
+			if (preview) {
+				Doc3D& doc = preview->doc;
 				Vector<String> names;
 				for (int i = 0; i < doc.GetEmbodimentsCount(); ++i) {
 					names.Add(doc.GetEmbodimentName(i).c_str());
@@ -70,18 +97,25 @@ private:
 				for (int i : GetSortOrder(names, &StandardPartsSelector::EmbodimentLess)) {
 					embodiment.Add(i, names[i]);
 				}
-				if (embodiment.GetCount()) embodiment.SetIndex(0);
-				LoadParams();
+				int restored = -1;
+				if (path == lastPath) {
+					restored = embodiment.FindKey(lastEmbodiment);
+					if (restored < 0 || embodiment.GetValue(restored) != lastEmbodimentLabel)
+						restored = embodiment.FindValue(lastEmbodimentLabel);
+				}
+				if (embodiment.GetCount()) embodiment.SetIndex(restored >= 0 ? restored : 0);
+				LoadParams(restored >= 0);
 			}
 		}
 		bOk.Enable(CanAccept());
 	}
 
 	// Внешние переменные исполнения. Комментарий «Длина:4,5,6» задаёт название и список значений
-	void LoadParams() {
+	void LoadParams(bool restore = false) {
 		params.Clear();
 		paramVars.Clear();
 		if (!CanAccept()) return;
+		Doc3D& doc = preview->doc;
 		doc.SetCurrentEmbodiment(~embodiment);
 		doc.Rebuild();
 		Part top = doc.GetTopPart();
@@ -100,9 +134,11 @@ private:
 					name = String(v.comment) + "(" + name + ")";
 				}
 			}
+			const String variable = v.name;
+			const double value = restore ? lastParams.Get(variable, v.value) : v.value;
 			int row = params.GetCount();
 			params.Add(name, v.value);
-			paramVars.Add(v.name);
+			paramVars.Add(variable);
 			if (values.GetCount()) {
 				DropList& list = params.CreateCtrl<DropList>(row, 1);
 				for (const String& s : values) {
@@ -110,9 +146,9 @@ private:
 					if (!IsNull(d)) list.Add(d, FormatDouble(d));
 				}
 				if (list.FindKey(v.value) < 0) list.Add(v.value, FormatDouble(v.value));
-				list <<= v.value;
+				list <<= list.HasKey(value) ? value : v.value;
 			} else {
-				params.CreateCtrl<EditDouble>(row, 1) <<= v.value;
+				params.CreateCtrl<EditDouble>(row, 1) <<= value;
 			}
 		}
 	}
@@ -167,17 +203,14 @@ public:
 		embodiment.WhenAction = [=]() { LoadParams(); };
 	}
 
-	~StandardPartsSelector() {
-		CloseModel();
-	}
-
-	// Модель передаётся в choice открытой; закрывает её вызывающий
+	// Копия модели остаётся открытой до завершения предпросмотра.
 	bool Choose(StandardPartChoice& choice) {
 		CloseModel();
 		models.Clear();
 		models.NoRoot();
 		LoadTree(0, AppendFileName(GetDocumentsFolder(), "Стандартные изделия"));
 		bOk.Disable();
+		if (!lastPath.IsEmpty()) models.FindSetCursor(lastPath);
 		if (Execute() != IDOK || !CanAccept()) {
 			CloseModel();
 			return false;
@@ -191,8 +224,11 @@ public:
 			choice.title << ", " << paramVars[i] << "=" << FormatDouble(value);
 		}
 		choice.path = docPath;
-		choice.doc = std::move(doc);
-		doc = Doc3D();
+		lastPath = choice.path;
+		lastEmbodiment = choice.embodiment;
+		lastEmbodimentLabel = embodiment.GetValue();
+		lastParams = clone(choice.params);
+		choice.preview = std::move(preview);
 		CloseModel();
 		return true;
 	}
@@ -204,41 +240,155 @@ public:
 		PropertyButton model {"Выберите модель"};
 	} mainTab {"Основные"};
 
-	MateConstraint planeMate;
-	MateConstraint axisMate;
+	Face plane{Node(nullptr)};
+	Face axis{Node(nullptr)};
+
+	void SetModelName(const std::string& name) {
+		modelName = name;
+		UpdateSelectionLabel();
+	}
 
 	bool OnPlacementChange(Node&& node) override {
 		if (node.GetType() != Face::TYPE) return false;
 		Face face(std::move(node));
 		if (face.IsPlanar()) {
-			if (!planeMate) {
-				Part phantom = GetPhantom();
-				planeMate = AddMateConstraint(MateCoincidence,
-					phantom ? Node(phantom.GetPlaneXOY()) : Node(nullptr), Node(nullptr), MateDirSame);
-			} else if (!planeMate.GetFirst() && GetPhantom()) {
-				planeMate.SetFirst(GetPhantom().GetPlaneXOY());
-			}
-			planeMate.SetSecond(std::move(face));
-			return true;
+			auto sample = face.GetSample();
+			if (!sample || !ToAssemblyCoordinates(face, sample->point, sample->normal)) return false;
+			planeSample = sample;
+			plane = std::move(face);
+		} else if (face.IsCylinder()) {
+			auto cylinder = face.GetCylinder();
+			if (!cylinder || !ToAssemblyCoordinates(face, cylinder->origin, cylinder->axis) ||
+			    Dot(cylinder->axis, cylinder->axis) < 1e-12) return false;
+			cylinderAxis = cylinder;
+			axis = std::move(face);
+		} else {
+			return false;
 		}
-		if (face.IsCylinder()) {
-			if (!axisMate) {
-				Part phantom = GetPhantom();
-				axisMate = AddMateConstraint(MateConcentric,
-					phantom ? Node(phantom.GetAxisOZ()) : Node(nullptr), Node(nullptr), MateDirUndefined);
-			} else if (!axisMate.GetFirst() && GetPhantom()) {
-				axisMate.SetFirst(GetPhantom().GetAxisOZ());
-			}
-			axisMate.SetSecond(std::move(face));
-			return true;
-		}
-		return false;
+		RefreshPreview();
+		return true;
 	}
 
 	bool OnFilterObject(Node&& node) override {
 		if (node.GetType() != Face::TYPE) return false;
 		Face face(std::move(node));
 		return face.IsCylinder() || face.IsPlanar();
+	}
+
+	std::optional<Part::Placement> SelectedPlacement() const {
+		if (!planeSample || !cylinderAxis) return std::nullopt;
+		const Point& normal = planeSample->normal;
+		const double alongNormal = Dot(cylinderAxis->axis, normal);
+		if (std::abs(std::abs(alongNormal) - 1.0) > 1e-5) return std::nullopt;
+		const double distance = Dot(Difference(planeSample->point, cylinderAxis->origin), normal) / alongNormal;
+		return Placement(Offset(cylinderAxis->origin, cylinderAxis->axis, distance), normal);
+	}
+
+	void ResetAxis() {
+		axis = Face(Node(nullptr));
+		cylinderAxis.reset();
+	}
+
+	void CancelPreviewRefresh() {
+		previewRefresh.Kill();
+		lastPreviewOrigin.reset();
+	}
+
+	void RefreshPreview() {
+		previewRefresh.KillPost([this]() {
+			UpdateSelectionLabel();
+			lastPreviewOrigin.reset();
+			UpdatePreview();
+			if (!planeSample || !cylinderAxis) {
+				previewRefresh.Set(-16, [this]() { UpdatePreview(); });
+			}
+		});
+	}
+
+private:
+	using Point = Vertex::Point3D;
+	std::string modelName;
+	std::optional<Face::Sample> planeSample;
+	std::optional<Face::Cylinder> cylinderAxis;
+	TimeCallback previewRefresh;
+	std::optional<Point> lastPreviewOrigin;
+
+	void UpdateSelectionLabel() {
+		const char* status = "";
+		if (planeSample && cylinderAxis) {
+			status = SelectedPlacement() ? " — обе грани выбраны" : " — грани несовместимы";
+		} else if (planeSample) {
+			status = " — плоскость выбрана";
+		} else if (cylinderAxis) {
+			status = " — ось выбрана";
+		}
+		mainTab.model.SetName(modelName + status);
+	}
+
+	std::optional<Part::Placement> CursorPlacement() {
+		if (planeSample && cylinderAxis) return SelectedPlacement();
+		const auto ray = GetCursorRay();
+		if (!ray) return std::nullopt;
+
+		if (planeSample) {
+			const auto& surface = *planeSample;
+			const double denominator = Dot(ray->direction, surface.normal);
+			if (std::abs(denominator) < 1e-6) return std::nullopt;
+			const double distance = Dot(Difference(surface.point, ray->origin), surface.normal) / denominator;
+			return Placement(Offset(ray->origin, ray->direction, distance), surface.normal);
+		}
+		if (cylinderAxis) {
+			const auto& cylinder = *cylinderAxis;
+			const Point offset = Difference(ray->origin, cylinder.origin);
+			// Ближайшая к лучу курсора точка на оси отверстия.
+			const double directionSquared = Dot(ray->direction, ray->direction);
+			const double projection = Dot(ray->direction, cylinder.axis);
+			const double denominator = directionSquared - projection * projection;
+			if (denominator < 1e-6) return std::nullopt;
+			const double distance = (directionSquared * Dot(offset, cylinder.axis) -
+			                         projection * Dot(offset, ray->direction)) / denominator;
+			return Placement(Offset(cylinder.origin, cylinder.axis, distance), cylinder.axis);
+		}
+		return Placement(ray->origin, Point{0, 0, 1});
+	}
+
+	void UpdatePreview() {
+		try {
+			const auto placement = CursorPlacement();
+			if (!placement) return;
+			if (lastPreviewOrigin) {
+				const Point delta = Difference(*lastPreviewOrigin, placement->origin);
+				if (Dot(delta, delta) < 1e-8) return;
+			}
+			if (SetPreviewPlacement(*placement)) lastPreviewOrigin = placement->origin;
+		} catch (const Kompas3DException& e) {
+			CancelPreviewRefresh();
+			Kompas3D::Error(e.what());
+		}
+	}
+
+	static Point Difference(const Point& a, const Point& b) {
+		return {a.x - b.x, a.y - b.y, a.z - b.z};
+	}
+
+	static Point Offset(const Point& origin, const Point& direction, double distance) {
+		return {origin.x + distance * direction.x, origin.y + distance * direction.y,
+		        origin.z + distance * direction.z};
+	}
+
+	static double Dot(const Point& a, const Point& b) {
+		return a.x * b.x + a.y * b.y + a.z * b.z;
+	}
+
+	static Point Cross(const Point& a, const Point& b) {
+		return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+	}
+
+	static Part::Placement Placement(const Point& origin, const Point& z) {
+		Point y = Cross(z, std::abs(z.x) < 0.9 ? Point{1, 0, 0} : Point{0, 1, 0});
+		const double length = std::sqrt(Dot(y, y));
+		y = {y.x / length, y.y / length, y.z / length};
+		return {origin, Cross(y, z), y, z};
 	}
 };
 
@@ -247,9 +397,9 @@ public:
 class StandardParts {
 	StandardPartsSelector selector;
 	InsertModelProc* proc = nullptr;
-	Doc3D doc;
-	// Выбранные изделия. Фантом и сопряжения ссылаются на их модели, поэтому закрываем при выходе из команды
+	// Копии должны пережить процесс и его фантом.
 	Array<StandardPartChoice> choices;
+	Doc3D doc;
 	StandardPartChoice* choice = nullptr;
 	Part part; // фантом: деталь выбранного исполнения
 	// После proc->Stop() КОМПАС присылает событие кнопки 2 — его нельзя принять за выход из команды
@@ -266,9 +416,6 @@ public:
 
 private:
 	void CloseDocs() {
-		for (StandardPartChoice& c : choices) {
-			if (c.doc) c.doc.Close();
-		}
 		choices.Clear();
 		choice = nullptr;
 	}
@@ -288,7 +435,7 @@ private:
 		}
 		choice = &c;
 		// Значения параметров записываем в модель до того, как взять деталь исполнения для фантома
-		Doc3D& model = c.doc;
+		Doc3D& model = c.preview->doc;
 		model.SetCurrentEmbodiment(c.embodiment);
 		Part top = model.GetTopPart();
 		for (int i = 0; i < c.params.GetCount(); ++i) {
@@ -307,10 +454,11 @@ private:
 	void NewProcess() {
 		proc =&doc.CreatePorcess<InsertModelProc>(); // прежний процесс удаляется здесь
 		proc->SetCaption("Стандартные изделия");
-		if (choice) proc->mainTab.model.SetName(choice->title.ToStd());
+		if (choice) proc->SetModelName(choice->title.ToStd());
 		SetupHandlers();
-		if (part) proc->SetPhantom(part);
+		SetPreviewModel();
 		bool run = proc->Run(false, false);
+		proc->RefreshPreview();
 		RLOG("StandardParts: new process, phantom " << (bool)part << ", run " << run);
 	}
 
@@ -318,17 +466,20 @@ private:
 	// процесс перестаёт реагировать на выбор граней. Работает только из обработчика события
 	// КОМПАС; новый процесс, созданный не из команды, получает «мёртвый» фантом
 	void StopForRestart() {
+		proc->CancelPreviewRefresh();
 		++pendingStops;
 		proc->Stop();
 	}
 
-	void RestartWithPhantom(bool stopped = false) {
-		if (!stopped) StopForRestart();
-		proc->SetPhantom(part);
+	void SetPreviewModel() {
+		if (part && !proc->SetPreviewModel(part)) {
+			Kompas3D::Error("Не могу отобразить предпросмотр стандартного изделия");
+		}
+	}
+
+	void RestartWithPhantom() {
 		bool run = proc->Run(false, true);
-		// Сопряжения процесса ссылаются на плоскость и ось прежнего фантома
-		if (proc->planeMate) proc->planeMate.SetFirst(part.GetPlaneXOY());
-		if (proc->axisMate) proc->axisMate.SetFirst(part.GetAxisOZ());
+		proc->RefreshPreview();
 		RLOG("StandardParts: restart with phantom, run " << run);
 	}
 
@@ -336,7 +487,9 @@ private:
 		proc->mainTab.model.WhenClick = [=]() {
 			try {
 				if (!Choose()) return;
-				if (choice) proc->mainTab.model.SetName(choice->title.ToStd());
+				if (choice) proc->SetModelName(choice->title.ToStd());
+				StopForRestart();
+				SetPreviewModel();
 				RestartWithPhantom();
 			} catch (const Kompas3DException& e) {
 				Kompas3D::Error(e.what());
@@ -344,25 +497,15 @@ private:
 		};
 
 		proc->WhenButtonClick = [=](int buttonId) {
-			RLOG("StandardParts: button " << buttonId << ", plane " << (bool)proc->planeMate.GetSecond()
-			     << ", axis " << (bool)proc->axisMate.GetSecond());
+			RLOG("StandardParts: button " << buttonId << ", plane " << (bool)proc->plane
+			     << ", axis " << (bool)proc->axis);
 			if (buttonId == 1) {
 				try {
-					if (!part || !choice || !proc->planeMate.GetSecond() || !proc->axisMate.GetSecond()) {
-						return false; // грани не выбраны — вставлять некуда
-					}
-					std::optional<Part::Placement> at = part.GetPlacement();
-					Node plane = std::move(proc->planeMate.GetSecond());
-					Node axis = std::move(proc->axisMate.GetSecond());
-					// Плоскость оставляем, а отверстие сбрасываем: фантом следует за указателем
-					// по той же грани до выбора следующего отверстия. Убрать одно сопряжение API
-					// не позволяет — удаляем все и создаём сопряжение с плоскостью заново.
-					// В v23 временные сопряжения снимаются при остановке предпросмотра.
-					// Снимаем их до создания постоянных сопряжений сборки.
-					const bool cleared = proc->ClearMateConstraints();
-					proc->planeMate = MateConstraint();
-					proc->axisMate = MateConstraint();
-					if (!cleared) StopForRestart();
+					if (!part || !choice) return false;
+					const auto at = proc->SelectedPlacement();
+					if (!at) return false;
+					StopForRestart();
+					const bool hasParameters = !choice->params.IsEmpty();
 					// Компонент из файла каталога штатной вставкой API7. Вставка детали другого документа
 					// (AddPart → SetPartFromFile) работает, но сопряжения такого компонента появляются
 					// в дереве только после переоткрытия сборки
@@ -370,40 +513,22 @@ private:
 						for (int i = 0; i < choice->params.GetCount(); ++i) {
 							newPart.SetVariable(choice->params.GetKey(i).ToStd(), choice->params[i]);
 						}
-						if (choice->params.GetCount()) newPart.Rebuild();
+						if (hasParameters) newPart.Rebuild();
 						// Компонент встаёт в начало координат — ставим его туда, где стоял фантом
-						bool placed = at && newPart.SetPlacement(*at);
-						bool planeOk = doc.AddMateConstraint(MateCoincidence, plane,
+						bool placed = newPart.SetPlacement(*at);
+						bool planeOk = doc.AddMateConstraint(MateCoincidence, proc->plane,
 								newPart.GetPlaneXOY(), MateDirSame, MateFixedNone);
-						bool axisOk = doc.AddMateConstraint(MateConcentric, axis,
+						bool axisOk = doc.AddMateConstraint(MateConcentric, proc->axis,
 								newPart.GetAxisOZ(), MateDirUndefined, MateFixedNone);
-						RLOG("StandardParts: inserted, mates cleared " << cleared << ", placed " << placed
+						// Перестроение обновляет геометрию вставок одного исполнения с разными параметрами.
+						if (hasParameters) doc.Rebuild();
+						RLOG("StandardParts: inserted, placed " << placed
 						     << ", plane mate " << planeOk << ", axis mate " << axisOk);
 					} else {
 						RLOG("StandardParts: AddComponent failed " << choice->path);
 					}
-					// Деталь, переданная в AddPart, фантомом больше не показывается — берём её заново
-					part = choice->doc.GetEmbodiment(choice->embodiment);
-					RestartWithPhantom(!cleared);
-					// Процесс запускается отложенно (Run с PostMessage): сопряжение, созданное до запуска,
-					// фантом не держит, пока не выбрано отверстие. Создаём его после запуска и пересчитываем фантом
-					if (plane) {
-						auto face = std::make_shared<Node>(std::move(plane));
-						InsertModelProc* p = proc;
-						PostCallback([=]() {
-							if (p != proc || proc->planeMate) return;
-							try {
-								Part phantom = proc->GetPhantom();
-								if (!phantom) return;
-								proc->planeMate = proc->AddMateConstraint(MateCoincidence,
-									Node(phantom.GetPlaneXOY()), std::move(*face), MateDirSame);
-								proc->Update();
-								RLOG("StandardParts: plane restored " << (bool)proc->planeMate.GetSecond());
-							} catch (const Kompas3DException& e) {
-								Kompas3D::Error(e.what());
-							}
-						});
-					}
+					proc->ResetAxis();
+					RestartWithPhantom();
 				} catch (const Kompas3DException& e) {
 					Kompas3D::Error(e.what());
 				}
@@ -418,6 +543,7 @@ private:
 			// Выход из команды. КОМПАС завершает процесс после выхода из обработчика, а фантом —
 			// деталь открытой модели: закрытие модели до этого портит сборку, и она падает при сохранении.
 			// Поэтому всё освобождаем отложенно, когда процесс уже завершён
+			proc->CancelPreviewRefresh();
 			InsertModelProc* p = proc;
 			PostCallback([=]() {
 				if (p == proc) Release();
